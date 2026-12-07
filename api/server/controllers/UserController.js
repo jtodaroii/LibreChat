@@ -22,6 +22,7 @@ const {
   stopUserGenerations,
   deleteAllSharedLinksWithCleanup,
   eraseAccountData,
+  findRefusedFileDeletions,
   createUserDeletionAttempt,
   deleteUserMCPServers,
   revokeUserCodeEnvironmentWorkers,
@@ -418,6 +419,8 @@ const deleteUserController = async (req, res) => {
         /** The DELETE carries no body without 2FA, and account erasure targets no assistant. */
         deleteStoredFiles: (files) =>
           processDeleteRequest({ req: Object.assign(Object.create(req), { body: {} }), files }),
+        findRefusedFileDeletions: (files) =>
+          findRefusedFileDeletions(files, { fileConfig: req.config?.fileConfig }),
         ...createMCPServerCleanup(user.id),
         onSessionsDeleted: () => clearSessionHintCookie(res),
       },

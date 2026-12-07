@@ -1,9 +1,11 @@
 import { FileSources, getCodeEnvRefs } from 'librechat-data-provider';
 import type { ClearFileEmbeddingsParams, FileStorageCleanupParams } from '@librechat/data-schemas';
-import type { CodeEnvReferenceSet } from 'librechat-data-provider';
+import type { CodeEnvReferenceSet, TFileConfig } from 'librechat-data-provider';
 import type { FileStorageDeletionObserver } from './dispatch';
 import type { FileDeleteStorage } from './operations';
+import type { VectorDeletionFile } from './rag';
 import { withFileDeletion, isDefinitiveFileStorageFailure } from './operations';
+import { getVectorDeletionRefusal, isRagEnabled } from './rag';
 import { getSafeErrorMetadata } from '../utils/errors';
 
 const MISSING_STORAGE_CODES = new Set<string | number>([
@@ -73,6 +75,47 @@ function readEmbeddedEntities(value: unknown): string[] | undefined {
   return value;
 }
 
+const RETAINED_FILE_CLEANUP_REFUSAL = 'Retained file cleanup requires upgraded readers';
+
+function hasCodeEnvReference(file: Pick<StorageFile, 'metadata'>): boolean {
+  return getCodeEnvRefs(file.metadata as CodeEnvReferenceSet | undefined).length > 0;
+}
+
+export type StoredFileDeletionCheck = StorageFile &
+  Omit<VectorDeletionFile, 'metadata'> & { source?: string };
+
+export interface RefusedFileDeletion {
+  file_id: string;
+  reason: string;
+}
+
+/**
+ * Lists the stored files that the storage and vector deletion gates would refuse, without
+ * deleting anything, so a caller that must remove every file can stop before its first write.
+ */
+export function findRefusedFileDeletions(
+  files: readonly StoredFileDeletionCheck[],
+  {
+    fileConfig,
+    ragApiUrl = process.env.RAG_API_URL,
+  }: {
+    fileConfig?: Pick<TFileConfig, 'retainedFileCleanup' | 'vectorOwnershipTrackingStart'>;
+    ragApiUrl?: string;
+  },
+): RefusedFileDeletion[] {
+  const vectorGateActive = isRagEnabled(ragApiUrl);
+  return files.flatMap((file): RefusedFileDeletion[] => {
+    if (file.source === FileSources.text) return [];
+    const embedded = file.embedded === true;
+    if ((embedded || hasCodeEnvReference(file)) && fileConfig?.retainedFileCleanup !== true) {
+      return [{ file_id: file.file_id, reason: RETAINED_FILE_CLEANUP_REFUSAL }];
+    }
+    if (!embedded || !vectorGateActive) return [];
+    const reason = getVectorDeletionRefusal(file, fileConfig?.vectorOwnershipTrackingStart);
+    return reason ? [{ file_id: file.file_id, reason }] : [];
+  });
+}
+
 /** Keep the primary readable until every secondary has settled successfully or is already absent. */
 export function createDeleteFileWithSecondaryStorage<
   TRequest extends {
@@ -102,8 +145,7 @@ export function createDeleteFileWithSecondaryStorage<
   logger: { warn: (message: string, error: unknown) => void };
 }): DeleteStorageFile<TRequest, TFile, TClient> {
   return async (req, file, client) => {
-    const hasCodeEnvRef =
-      getCodeEnvRefs(file.metadata as CodeEnvReferenceSet | undefined).length > 0;
+    const hasCodeEnvRef = hasCodeEnvReference(file);
     const providerOnly =
       (source === FileSources.openai || source === FileSources.azure) &&
       req.body?.assistant_id != null &&
@@ -115,7 +157,7 @@ export function createDeleteFileWithSecondaryStorage<
       (file.embedded === true || hasCodeEnvRef) &&
       req.config?.fileConfig?.retainedFileCleanup !== true
     ) {
-      throw new Error('Retained file cleanup requires upgraded readers');
+      throw new Error(RETAINED_FILE_CLEANUP_REFUSAL);
     }
     const deleteStorage = async (
       primaryDeleted: (confirmed?: boolean) => void,

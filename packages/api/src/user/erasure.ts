@@ -10,6 +10,7 @@ import type {
 } from '../mcp/oauth/cleanup';
 import type { CheckpointDeletion } from '~/agents/checkpoints/deletion';
 import type { FileDeletionOutcome } from '../files/deletion';
+import type { RefusedFileDeletion } from '../files/storage';
 import {
   cleanupDeletedMCPServerOAuthUsers,
   prepareMCPServerOAuthDeletion,
@@ -68,6 +69,8 @@ export interface UserErasureDeps extends ErasureMethods {
   deleteSubscriptions: (userId: string) => Promise<unknown>;
   /** Removes stored file objects (local disk, S3, Firebase, vector store) before their metadata. */
   deleteStoredFiles: (files: IMongoFile[]) => Promise<Required<FileDeletionOutcome>>;
+  /** Lists the stored files `deleteStoredFiles` would refuse, checked before anything is erased. */
+  findRefusedFileDeletions: (files: IMongoFile[]) => RefusedFileDeletion[];
   /** Runtime cleanup for a removed MCP server; each hook is best effort. */
   invalidateMCPServerTools?: (serverName: string) => Promise<unknown>;
   disconnectMCPServer?: (serverName: string) => Promise<unknown>;
@@ -90,6 +93,9 @@ export interface ErasureFile {
   bytes: number;
   embedded?: boolean;
   temp_file_id?: string;
+  metadata?: Record<string, unknown>;
+  embeddingOwnersComplete?: boolean;
+  embeddingOwnersTrackedAt?: Date | string;
 }
 
 type DeleteUserRecords = (userId: string) => Promise<unknown>;
@@ -125,6 +131,7 @@ interface ErasureCascade<File extends { file_id: string }> {
     options: { includeTrashed: true },
   ): Promise<readonly unknown[] | null>;
   deleteStoredFiles(files: File[]): Promise<Required<FileDeletionOutcome>>;
+  findRefusedFileDeletions(files: File[]): RefusedFileDeletion[];
   deleteFiles(
     ids: string[],
     user: undefined,
@@ -436,6 +443,26 @@ export async function eraseUserData(
   });
 }
 
+/**
+ * A file the deletion gates refuse is refused on every retry, so the erasure stops before its
+ * first delete instead of removing chats and then failing at the files.
+ */
+async function assertStoredFilesDeletable<File extends { file_id: string }>(
+  userId: string,
+  deps: Pick<ErasureCascade<File>, 'getFiles' | 'findRefusedFileDeletions'>,
+): Promise<void> {
+  const files = await deps.getFiles({ user: userId }, undefined, undefined, undefined, {
+    includeTrashed: true,
+  });
+  const refused = deps.findRefusedFileDeletions(files ?? []);
+  if (refused.length === 0) {
+    return;
+  }
+  const detail = refused.map(({ file_id, reason }) => `${file_id}: ${reason}`).join('; ');
+  logger.warn(`[eraseUserData] Stored files of user ${userId} cannot be deleted: ${detail}`);
+  throw new Error('Stored file deletion refused');
+}
+
 async function runErasure<File extends { file_id: string }>(
   params: UserErasureParams,
   deps: ErasureCascade<File>,
@@ -443,6 +470,7 @@ async function runErasure<File extends { file_id: string }>(
 ): Promise<void> {
   const { userId, tenantId, checkpointer, keepTransactions = false } = params;
 
+  await assertStoredFilesDeletable(userId, deps);
   const checkpointDeletion = await deps.openCheckpointDeletion(
     userId,
     tenantId,

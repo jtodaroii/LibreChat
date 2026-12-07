@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os';
 import { FileSources } from 'librechat-data-provider';
 import { mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import type { FileStorageDeletionObserver } from './dispatch';
-import { createDeleteFileWithSecondaryStorage, isMissingStorageError } from './storage';
+import {
+  createDeleteFileWithSecondaryStorage,
+  findRefusedFileDeletions,
+  isMissingStorageError,
+} from './storage';
 import { createFileProvisionRecovery } from './operations';
 import { dispatchFileDeletion } from './dispatch';
 import { createVectorFileDeleter } from './rag';
@@ -690,6 +694,60 @@ describe('createDeleteFileWithSecondaryStorage', () => {
     await remove(req, {});
     expect(getDeleteFile).not.toHaveBeenCalled();
     expect(primary).toHaveBeenCalledWith(req, {}, undefined);
+  });
+});
+
+describe('findRefusedFileDeletions', () => {
+  const start = new Date(Date.now() - 60_000);
+  const upgraded = {
+    fileConfig: { retainedFileCleanup: true, vectorOwnershipTrackingStart: start.toISOString() },
+    ragApiUrl: 'http://rag.invalid',
+  };
+  const tracked = { embeddingOwnersComplete: true, embeddingOwnersTrackedAt: new Date() };
+
+  it('refuses embedded and code-referenced files until retained cleanup is enabled', () => {
+    const files = [
+      { file_id: 'embedded', embedded: true },
+      { file_id: 'code', metadata: { codeEnvRefs: { default: { file_id: 'remote' } } } },
+      { file_id: 'plain' },
+      { file_id: 'text', source: FileSources.text, embedded: true },
+    ];
+    expect(findRefusedFileDeletions(files, { fileConfig: {} })).toEqual([
+      { file_id: 'embedded', reason: 'Retained file cleanup requires upgraded readers' },
+      { file_id: 'code', reason: 'Retained file cleanup requires upgraded readers' },
+    ]);
+  });
+
+  it('applies the vector ownership gate only when the RAG API is configured', () => {
+    const legacy = { file_id: 'legacy', embedded: true };
+    expect(findRefusedFileDeletions([legacy], { ...upgraded, ragApiUrl: '' })).toEqual([]);
+    expect(findRefusedFileDeletions([legacy], upgraded)).toEqual([
+      { file_id: 'legacy', reason: 'Complete vector ownership must be recorded before deletion' },
+    ]);
+  });
+
+  it('refuses ownership recorded before the cutoff and accepts ownership after it', () => {
+    const files = [
+      { ...tracked, file_id: 'before', embedded: true, embeddingOwnersTrackedAt: new Date(0) },
+      { ...tracked, file_id: 'after', embedded: true },
+    ];
+    expect(findRefusedFileDeletions(files, upgraded)).toEqual([
+      { file_id: 'before', reason: 'Vector ownership predates the safe writer rollout' },
+    ]);
+  });
+
+  it('agrees with the vector deleter it predicts', async () => {
+    const httpClient = { delete: jest.fn(), get: jest.fn() };
+    const deleteVectors = createVectorFileDeleter({
+      baseUrl: upgraded.ragApiUrl,
+      httpClient,
+      generateToken: () => 'token',
+      ownershipTrackingStart: upgraded.fileConfig.vectorOwnershipTrackingStart,
+    });
+    const legacy = { file_id: 'legacy', embedded: true };
+    const [refusal] = findRefusedFileDeletions([legacy], upgraded);
+    await expect(deleteVectors({ user: { id: 'user' } }, legacy)).rejects.toThrow(refusal.reason);
+    expect(httpClient.delete).not.toHaveBeenCalled();
   });
 });
 

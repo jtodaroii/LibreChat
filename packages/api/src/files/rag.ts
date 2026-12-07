@@ -118,6 +118,45 @@ export async function hasEntityEmbeddings({
   return Array.isArray(data) && data.some(([chunk]) => chunk?.metadata?.user_id === entity_id);
 }
 
+export type VectorDeletionFile = Omit<DeleteRagFileParams['file'], 'metadata'> & {
+  metadata?: { embeddedEntities?: unknown };
+};
+
+/** Why vector deletion refuses a file before sending any request, or `undefined` when it proceeds. */
+export function getVectorDeletionRefusal(
+  file: VectorDeletionFile,
+  ownershipTrackingStart: string | undefined,
+): string | undefined {
+  const entities = file.metadata?.embeddedEntities;
+  if (
+    entities != null &&
+    (!Array.isArray(entities) || entities.some((id) => typeof id !== 'string' || !id))
+  ) {
+    return 'Invalid file embedding snapshot';
+  }
+  if (file.embeddingOwnersComplete !== true) {
+    return 'Complete vector ownership must be recorded before deletion';
+  }
+  if (file.unrecordedUpload === true) return undefined;
+  const start = ownershipTrackingStart == null ? NaN : Date.parse(ownershipTrackingStart);
+  const tracked = file.embeddingOwnersTrackedAt;
+  let trackedAt = NaN;
+  if (tracked instanceof Date) trackedAt = tracked.getTime();
+  else if (typeof tracked === 'string') trackedAt = Date.parse(tracked);
+  const now = Date.now();
+  // Old writers can preserve the boolean while dropping owners. Exclude the overlap era.
+  if (
+    !Number.isFinite(start) ||
+    start > now ||
+    !Number.isFinite(trackedAt) ||
+    trackedAt < start ||
+    trackedAt > now
+  ) {
+    return 'Vector ownership predates the safe writer rollout';
+  }
+  return undefined;
+}
+
 /** A skipped or failed request must never be reported as a removed vector copy. */
 export function createVectorFileDeleter({
   baseUrl,
@@ -139,41 +178,15 @@ export function createVectorFileDeleter({
   return async (req, file) => {
     if (!file.embedded || !baseUrl) return undefined;
     if (!req.user.id) throw new Error('Invalid vector deletion principal');
-    const entities = file.metadata?.embeddedEntities;
-    if (
-      entities != null &&
-      (!Array.isArray(entities) || entities.some((id) => typeof id !== 'string' || !id))
-    ) {
-      throw new Error('Invalid file embedding snapshot');
-    }
-    if (file.embeddingOwnersComplete !== true) {
-      throw new Error('Complete vector ownership must be recorded before deletion');
-    }
-    if (file.unrecordedUpload !== true) {
-      const start = ownershipTrackingStart == null ? NaN : Date.parse(ownershipTrackingStart);
-      const tracked = file.embeddingOwnersTrackedAt;
-      let trackedAt = NaN;
-      if (tracked instanceof Date) trackedAt = tracked.getTime();
-      else if (typeof tracked === 'string') trackedAt = Date.parse(tracked);
-      const now = Date.now();
-      // Old writers can preserve the boolean while dropping owners. Exclude the overlap era.
-      if (
-        !Number.isFinite(start) ||
-        start > now ||
-        !Number.isFinite(trackedAt) ||
-        trackedAt < start ||
-        trackedAt > now
-      ) {
-        throw new Error('Vector ownership predates the safe writer rollout');
-      }
-    }
+    const refusal = getVectorDeletionRefusal(file, ownershipTrackingStart);
+    if (refusal) throw new Error(refusal);
     const headers = () => ({
       Authorization: `Bearer ${generateToken(req.user.id)}`,
       'Content-Type': 'application/json',
       accept: 'application/json',
     });
     // Unscoped embeds can live in RAG's public scope even when metadata records a user ID.
-    const namespaces = [...new Set(entities ?? []), undefined];
+    const namespaces = [...new Set(file.metadata?.embeddedEntities ?? []), undefined];
     const results = await Promise.allSettled(
       namespaces.map((entity_id) =>
         limit(async () => {

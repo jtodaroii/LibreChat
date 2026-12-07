@@ -77,6 +77,7 @@ jest.mock('@librechat/api', () => ({
     .createUserDeletionAttempt,
   cancelUserDataDeletion: jest.requireActual('../../../../packages/api/src/user/erasure.ts')
     .cancelUserDataDeletion,
+  findRefusedFileDeletions: jest.fn(() => []),
   revokeUserCodeEnvironmentWorkers: (...args) => mockRevokeUserCodeEnvironmentWorkers(...args),
   GenerationJobManager: {
     getAccountCleanupJobIdsForUser: (...args) => mockGetCleanupBlockingJobIdsForUser(...args),
@@ -276,7 +277,7 @@ describe('deleteUserController - 2FA enforcement', () => {
     const req = { user: { id: USER_ID, _id: USER_ID, email: 'a@b.com' } };
     const res = createRes();
     mockGetUserById.mockResolvedValue({ _id: USER_ID, twoFactorEnabled: false });
-    mockGetFiles.mockResolvedValueOnce(files);
+    mockGetFiles.mockResolvedValueOnce(files).mockResolvedValueOnce(files);
 
     await deleteUserController(req, res);
 

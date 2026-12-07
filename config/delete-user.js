@@ -14,6 +14,7 @@ const { User } = createModels(mongoose);
 require('module-alias')({ base: path.resolve(__dirname, '..', 'api') });
 const {
   eraseAccountData,
+  findRefusedFileDeletions,
   createUserDeletionAttempt,
   GenerationJobManager,
   createStreamServices,
@@ -240,6 +241,8 @@ async function gracefulExit(code = 0) {
           deleteSubscriptions: (id) => createSubscriptions(mongoose).purge(id),
           deleteStoredFiles: (files) =>
             runInUserTenant(async () => processDeleteRequest({ req: fileRequest, files })),
+          findRefusedFileDeletions: (files) =>
+            findRefusedFileDeletions(files, { fileConfig: userAppConfig?.fileConfig }),
           /** Server names are unique per tenant, so these lookups stay in the deleted user's tenant. */
           findMCPServerOAuthTokenUserIds: (serverName, tenantId) =>
             runInUserTenant(async () =>

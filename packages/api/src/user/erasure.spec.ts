@@ -32,6 +32,7 @@ import { autoMigrateLegacyLink, deleteAllSharedLinksWithCleanup } from '~/shared
 import { MCPOAuthHandler, MCPTokenStorage, getMCPOAuthLeaseId } from '~/mcp/oauth';
 import { createSkillDeletionService } from '../skills/deletionService';
 import { cleanupMCPServerOAuth } from '~/mcp/oauth/cleanup';
+import { findRefusedFileDeletions } from '~/files/storage';
 import { createFavoriteRuntime } from '~/app/persistence';
 import { FlowStateManager } from '~/flow/manager';
 
@@ -158,6 +159,9 @@ function createDeps() {
       order.push('deleteStoredFiles');
       return { deletedFileIds: files.map((file) => file.file_id), failedFileIds: [] };
     }),
+    findRefusedFileDeletions: jest.fn((files: ErasureFile[]) =>
+      findRefusedFileDeletions(files, { fileConfig: {}, ragApiUrl: undefined }),
+    ),
     invalidateMCPServerTools: jest.fn(async () => undefined),
     disconnectMCPServer: jest.fn(async () => undefined),
   };
@@ -279,8 +283,94 @@ describe('eraseUserData', () => {
     );
     expect(await count('File', { user: userId, file_id: 'newly-provisioned' })).toBe(1);
     expect(deleteKeys).not.toHaveBeenCalled();
-    expect(getFiles).toHaveBeenNthCalledWith(2, { user }, undefined, { _id: 1 }, 1, {
+    expect(getFiles).toHaveBeenNthCalledWith(3, { user }, undefined, { _id: 1 }, 1, {
       includeTrashed: true,
+    });
+  });
+
+  describe('stored files the deletion gates refuse', () => {
+    const cutoff = new Date(Date.now() - 60_000);
+    const embedded = (file_id: string, owners?: { trackedAt: Date }) => ({
+      file_id,
+      filepath: `/uploads/${file_id}`,
+      source: 'local',
+      embedded: true,
+      ...(owners && { embeddingOwnersComplete: true, embeddingOwnersTrackedAt: owners.trackedAt }),
+    });
+    const retainedCleanup = (deps: UserErasureDeps) => {
+      deps.findRefusedFileDeletions = jest.fn((files) =>
+        findRefusedFileDeletions(files, {
+          fileConfig: {
+            retainedFileCleanup: true,
+            vectorOwnershipTrackingStart: cutoff.toISOString(),
+          },
+          ragApiUrl: 'http://rag.invalid',
+        }),
+      );
+    };
+
+    it.each([
+      ['the default file config', 'Retained file cleanup requires upgraded readers', false],
+      [
+        'retained cleanup and a cutoff',
+        'Complete vector ownership must be recorded before deletion',
+        true,
+      ],
+    ])(
+      'keeps the account and its chats on every attempt under %s',
+      async (_case, reason, upgraded) => {
+        const userId = new mongoose.Types.ObjectId();
+        const user = userId.toString();
+        await seedUser(userId);
+        await model('File').insertOne({ user: userId, ...embedded(`legacy-${user}`) });
+        await model('Message').insertOne({
+          user,
+          conversationId: `convo-${user}`,
+          messageId: user,
+        });
+        const { deps } = createDeps();
+        if (upgraded) retainedCleanup(deps);
+        const warn = jest.spyOn(logger, 'warn').mockImplementation(() => logger);
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await expect(eraseUserData({ userId: user }, deps)).rejects.toThrow(
+            'Stored file deletion refused',
+          );
+        }
+
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining(`legacy-${user}: ${reason}`));
+        expect(deps.openCheckpointDeletion).not.toHaveBeenCalled();
+        expect(deps.deleteStoredFiles).not.toHaveBeenCalled();
+        expect(await count('Conversation', { user })).toBe(1);
+        expect(await count('Message', { user })).toBe(1);
+        expect(await count('ChatProject', { user })).toBe(1);
+        expect(await count('File', { user: userId })).toBe(3);
+        warn.mockRestore();
+      },
+    );
+
+    it('erases a user whose embedded file records ownership after the cutoff', async () => {
+      const userId = new mongoose.Types.ObjectId();
+      const user = userId.toString();
+      await seedUser(userId);
+      await model('File').insertOne({
+        user: userId,
+        ...embedded(`tracked-${user}`, { trackedAt: new Date(cutoff.getTime() + 1_000) }),
+      });
+      const { deps } = createDeps();
+      retainedCleanup(deps);
+      /** Storage deletion clears the embedding flag before the record can be removed. */
+      deps.deleteStoredFiles = jest.fn(async (files) => {
+        const ids = files.map((file) => file.file_id);
+        await model('File').updateMany({ file_id: { $in: ids } }, { $set: { embedded: false } });
+        return { deletedFileIds: ids, failedFileIds: [] };
+      });
+
+      await eraseUserData({ userId: user }, deps);
+
+      expect(deps.findRefusedFileDeletions).toHaveBeenCalledTimes(1);
+      expect(await count('Conversation', { user })).toBe(0);
+      expect(await count('File', { user: userId })).toBe(0);
     });
   });
 

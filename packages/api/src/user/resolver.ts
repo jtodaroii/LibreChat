@@ -1,14 +1,16 @@
-import type { TCheckpointerConfig } from 'librechat-data-provider';
+import type { TCheckpointerConfig, TFileConfig } from 'librechat-data-provider';
 import type { UserErasureDeps, MCPOAuthErasureHooks, ErasureFile } from './erasure';
 import type { AdminErasureContext, AdminErasureTarget } from '~/admin/users';
 import type { FileDeletionOutcome } from '../files/deletion';
 import type { MCPServerLookupOptions } from '~/mcp/types';
+import { findRefusedFileDeletions } from '~/files/storage';
 
 type ErasureBaseDeps = Omit<
   UserErasureDeps,
   | 'openCheckpointDeletion'
   | 'deleteSharedLinks'
   | 'deleteStoredFiles'
+  | 'findRefusedFileDeletions'
   | 'invalidateMCPServerTools'
   | 'disconnectMCPServer'
   | 'mcpOAuth'
@@ -46,7 +48,13 @@ export interface ErasureResolverDeps {
     tenantId?: string;
     idOnTheSource?: string | null;
     failClosed?: boolean;
-  }) => Promise<{ endpoints?: { agents?: { checkpointer?: TCheckpointerConfig } } } | undefined>;
+  }) => Promise<
+    | {
+        endpoints?: { agents?: { checkpointer?: TCheckpointerConfig } };
+        fileConfig?: Pick<TFileConfig, 'retainedFileCleanup' | 'vectorOwnershipTrackingStart'>;
+      }
+    | undefined
+  >;
   processDeleteRequest: (params: {
     req: Record<string, unknown>;
     files: ErasureFile[];
@@ -123,6 +131,8 @@ export function createErasureResolver(deps: ErasureResolverDeps) {
           inTargetTenant(async () => deps.db.findMCPServerViewerUserIds(entries)),
         deleteStoredFiles: (files) =>
           inTargetTenant(async () => deps.processDeleteRequest({ req: fileRequest, files })),
+        findRefusedFileDeletions: (files) =>
+          findRefusedFileDeletions(files, { fileConfig: appConfig?.fileConfig }),
         invalidateMCPServerTools: (serverName) =>
           deps.invalidateCachedTools({ userId: id, serverName }),
         disconnectMCPServer: async (serverName) => {
